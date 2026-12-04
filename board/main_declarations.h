@@ -23,5 +23,8 @@ extern bool heartbeat_disabled;
 // siren state
 extern bool siren_enabled;
 
+// Tesla feature flags
+extern uint32_t tesla_feature_flags;
+
 // sound
 extern uint16_t sound_output_level;

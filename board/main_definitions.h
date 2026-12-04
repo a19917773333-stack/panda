@@ -16,3 +16,6 @@ bool heartbeat_disabled = false;            // set over USB
 
 // siren state
 bool siren_enabled = false;
+
+// Tesla feature flags
+uint32_t tesla_feature_flags = 0U;

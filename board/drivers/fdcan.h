@@ -2,6 +2,53 @@
 
 #include "board/drivers/drivers.h"
 
+#define TESLA_FEATURE_FLAG_KILL_NAG (1U << 0U)
+#define TESLA_FEATURE_FLAG_DMS_DISABLE (1U << 1U)
+// 0x39B DAS_status is on CAN2; the stock 0x3FD transport is on CAN1.
+#define TESLA_DMS_INJECT_BUS 1U
+#define TESLA_DMS_AP_STATE_BUS 2U
+#define TESLA_DMS_AP_STATE_STALE_US 500000U
+
+static uint8_t tesla_das_autopilot_state = 0U;
+static uint32_t tesla_das_autopilot_state_time = 0U;
+
+static void tesla_update_dms_state(const CANPacket_t *msg, uint8_t bus_number) {
+  if ((current_safety_mode != SAFETY_TESLA) || (bus_number != TESLA_DMS_AP_STATE_BUS) ||
+      (msg->addr != 0x39BU) || (GET_LEN(msg) != 8U) || msg->extended || msg->fd) {
+    return;
+  }
+  tesla_das_autopilot_state = msg->data[0] & 0x0FU;
+  tesla_das_autopilot_state_time = microsecond_timer_get();
+}
+
+static bool tesla_dms_disable_active(void) {
+  if ((tesla_feature_flags & TESLA_FEATURE_FLAG_DMS_DISABLE) == 0U) {
+    return false;
+  }
+  if (tesla_das_autopilot_state_time == 0U) {
+    return false;
+  }
+  if (get_ts_elapsed(microsecond_timer_get(), tesla_das_autopilot_state_time) >
+      TESLA_DMS_AP_STATE_STALE_US) {
+    return false;
+  }
+  return tesla_das_autopilot_state >= 3U && tesla_das_autopilot_state <= 6U;
+}
+
+static void tesla_inject_dms_frame(const CANPacket_t *msg, uint8_t bus_number) {
+  if ((bus_number != TESLA_DMS_INJECT_BUS) || (msg->addr != 0x3FDU) ||
+      (GET_LEN(msg) != 8U) || msg->extended || msg->fd ||
+      ((msg->data[0] & 0x07U) != 1U) ||
+      ((msg->data[5] & 0x08U) == 0U) || !tesla_dms_disable_active()) {
+    return;
+  }
+
+  CANPacket_t to_send = *msg;
+  to_send.data[5] &= (uint8_t)~0x08U;
+  can_set_checksum(&to_send);
+  can_send(&to_send, bus_number, true);
+}
+
 FDCAN_GlobalTypeDef *cans[PANDA_CAN_CNT] = {FDCAN1, FDCAN2, FDCAN3};
 
 static bool can_set_speed(uint8_t can_number) {
@@ -195,6 +242,8 @@ static void can_rx(uint8_t can_number) {
     }
     can_set_checksum(&to_push);
 
+    tesla_update_dms_state(&to_push, bus_number);
+    tesla_inject_dms_frame(&to_push, bus_number);
     // forwarding
     int bus_fwd_num = safety_fwd_hook(bus_number, to_push.addr);
     if (bus_fwd_num >= 0) {
@@ -208,6 +257,20 @@ static void can_rx(uint8_t can_number) {
       to_send.bus = to_push.bus;
       to_send.data_len_code = to_push.data_len_code;
       (void)memcpy(to_send.data, to_push.data, dlc_to_len[to_push.data_len_code]);
+      if ((current_safety_mode == SAFETY_TESLA) && ((tesla_feature_flags & 0x1U) != 0U) &&
+          (bus_number == 0U) && (bus_fwd_num == 2) && (to_push.addr == 0x370U) &&
+          (GET_LEN(&to_push) == 8U) && ((to_push.data[4] >> 6U) == 0U)) {
+        // Only modify the forwarded copy so safety still checks the real EPAS frame.
+        to_send.data[2] = (to_send.data[2] & 0xF0U) | 0x08U;
+        to_send.data[3] = 0xB6U;
+        to_send.data[4] |= 0x40U;
+        to_send.data[6] = (to_send.data[6] & 0xF0U) | ((to_send.data[6] + 1U) & 0x0FU);
+        uint8_t tesla_checksum = 0x73U;
+        for (uint8_t i = 0U; i < 7U; i++) {
+          tesla_checksum += to_send.data[i];
+        }
+        to_send.data[7] = tesla_checksum;
+      }
       can_set_checksum(&to_send);
 
       can_send(&to_send, bus_fwd_num, true);

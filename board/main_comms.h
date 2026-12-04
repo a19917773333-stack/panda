@@ -289,6 +289,13 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
         heartbeat_engaged_mads = (req->param2 == 1U);
         break;
       }
+    // **** 0xf4: set Tesla feature flags
+    case 0xf4:
+      tesla_feature_flags = ((uint32_t)req->param1) | (((uint32_t)req->param2) << 16U);
+      tesla_set_alpha_long_enabled((tesla_feature_flags & 0x04U) != 0U);
+      tesla_set_fsd_bridge_lat((tesla_feature_flags & 0x08U) != 0U);
+      tesla_set_fsd_long_chill((tesla_feature_flags & 0x10U) != 0U);
+      break;
     // **** 0xf6: set siren enabled
     case 0xf6:
       siren_enabled = (req->param1 != 0U);
