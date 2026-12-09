@@ -40,6 +40,9 @@ void set_safety_mode(uint16_t mode, uint16_t param) {
   }
   safety_tx_blocked = 0;
   safety_rx_invalid = 0;
+  if (mode_copy == SAFETY_TESLA) {
+    tesla_reset_nag_state();
+  }
 
   switch (mode_copy) {
     case SAFETY_SILENT:

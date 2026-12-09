@@ -384,3 +384,8 @@ bool can_init(uint8_t can_number) {
   }
   return ret;
 }
+
+static inline void tesla_reset_nag_state(void) {
+  tesla_nag_ap_state = 0xFFU;
+  tesla_nag_hands_on_require = 0xFFU;
+}
