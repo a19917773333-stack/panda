@@ -12,6 +12,68 @@
 static uint8_t tesla_das_autopilot_state = 0U;
 static uint32_t tesla_das_autopilot_state_time = 0U;
 
+static uint8_t tesla_nag_ap_state = 0xFFU;
+static uint8_t tesla_nag_hands_on_require = 0xFFU;
+static uint16_t tesla_nag_level2_base_raw = 0U;
+static uint32_t tesla_nag_rng_state = 0U;
+
+static uint32_t tesla_nag_random(uint32_t range) {
+  if (tesla_nag_rng_state == 0U) {
+    tesla_nag_rng_state = microsecond_timer_get() | 1U;
+  }
+  tesla_nag_rng_state ^= tesla_nag_rng_state << 13;
+  tesla_nag_rng_state ^= tesla_nag_rng_state >> 17;
+  tesla_nag_rng_state ^= tesla_nag_rng_state << 5;
+  return tesla_nag_rng_state % range;
+}
+
+static void tesla_update_nag_state(const CANPacket_t *msg, uint8_t bus_number) {
+  if ((current_safety_mode != SAFETY_TESLA) || (bus_number != TESLA_DMS_AP_STATE_BUS) ||
+      ((msg->addr != 0x399U) && (msg->addr != 0x39BU)) ||
+      (GET_LEN(msg) != 8U) || msg->extended || msg->fd) {
+    return;
+  }
+
+  const uint8_t hands_on_require = (msg->data[5] >> 2) & 0x0FU;
+  if ((hands_on_require == 2U) && (tesla_nag_hands_on_require != 2U)) {
+    tesla_nag_level2_base_raw = 2151U + tesla_nag_random(23U);  // 1.01-1.23 Nm
+  }
+  tesla_nag_ap_state = msg->data[0] & 0x0FU;
+  tesla_nag_hands_on_require = hands_on_require;
+}
+
+static bool tesla_inject_nag_frame(CANPacket_t *msg, uint8_t bus_number, int bus_fwd_num) {
+  const bool ap_active = (tesla_nag_ap_state >= 3U) && (tesla_nag_ap_state <= 6U);
+  const uint8_t hands_on_level = (msg->data[4] >> 6U) & 0x03U;
+  if ((current_safety_mode != SAFETY_TESLA) ||
+      ((tesla_feature_flags & TESLA_FEATURE_FLAG_KILL_NAG) == 0U) ||
+      (bus_number != 0U) || (bus_fwd_num != 2) || (msg->addr != 0x370U) ||
+      (GET_LEN(msg) != 8U) || msg->extended || msg->fd ||
+      !ap_active || (hands_on_level != 0U) || (tesla_nag_hands_on_require == 1U)) {
+    return false;
+  }
+
+  uint16_t torque_raw;
+  if (tesla_nag_hands_on_require == 2U) {
+    torque_raw = (uint16_t)((int32_t)tesla_nag_level2_base_raw + (int32_t)tesla_nag_random(5U) - 2);
+  } else if ((tesla_nag_hands_on_require == 3U) || (tesla_nag_hands_on_require == 4U)) {
+    torque_raw = 2276U + tesla_nag_random(5U);  // 2.26-2.30 Nm
+  } else {
+    return false;
+  }
+
+  msg->data[2] = (msg->data[2] & 0xF0U) | ((torque_raw >> 8) & 0x0FU);
+  msg->data[3] = torque_raw & 0xFFU;
+  msg->data[4] = (msg->data[4] & 0x3FU) | 0x40U;
+  msg->data[6] = (msg->data[6] & 0xF0U) | ((msg->data[6] + 1U) & 0x0FU);
+  uint8_t checksum = 0x73U;
+  for (uint8_t i = 0U; i < 7U; i++) {
+    checksum += msg->data[i];
+  }
+  msg->data[7] = checksum;
+  return true;
+}
+
 static void tesla_update_dms_state(const CANPacket_t *msg, uint8_t bus_number) {
   if ((current_safety_mode != SAFETY_TESLA) || (bus_number != TESLA_DMS_AP_STATE_BUS) ||
       (msg->addr != 0x39BU) || (GET_LEN(msg) != 8U) || msg->extended || msg->fd) {
@@ -244,6 +306,7 @@ static void can_rx(uint8_t can_number) {
 
     tesla_update_dms_state(&to_push, bus_number);
     tesla_inject_dms_frame(&to_push, bus_number);
+    tesla_update_nag_state(&to_push, bus_number);
     // forwarding
     int bus_fwd_num = safety_fwd_hook(bus_number, to_push.addr);
     if (bus_fwd_num >= 0) {
@@ -257,20 +320,8 @@ static void can_rx(uint8_t can_number) {
       to_send.bus = to_push.bus;
       to_send.data_len_code = to_push.data_len_code;
       (void)memcpy(to_send.data, to_push.data, dlc_to_len[to_push.data_len_code]);
-      if ((current_safety_mode == SAFETY_TESLA) && ((tesla_feature_flags & 0x1U) != 0U) &&
-          (bus_number == 0U) && (bus_fwd_num == 2) && (to_push.addr == 0x370U) &&
-          (GET_LEN(&to_push) == 8U) && ((to_push.data[4] >> 6U) == 0U)) {
-        // Only modify the forwarded copy so safety still checks the real EPAS frame.
-        to_send.data[2] = (to_send.data[2] & 0xF0U) | 0x08U;
-        to_send.data[3] = 0xB6U;
-        to_send.data[4] |= 0x40U;
-        to_send.data[6] = (to_send.data[6] & 0xF0U) | ((to_send.data[6] + 1U) & 0x0FU);
-        uint8_t tesla_checksum = 0x73U;
-        for (uint8_t i = 0U; i < 7U; i++) {
-          tesla_checksum += to_send.data[i];
-        }
-        to_send.data[7] = tesla_checksum;
-      }
+      // Only modify the forwarded copy so safety still checks the real EPAS frame.
+      (void)tesla_inject_nag_frame(&to_send, bus_number, bus_fwd_num);
       can_set_checksum(&to_send);
 
       can_send(&to_send, bus_fwd_num, true);
