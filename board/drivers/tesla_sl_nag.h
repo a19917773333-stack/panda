@@ -113,30 +113,24 @@ static bool tesla_sl_nag_inject_frame(
   if (tesla_sl_nag_is_self_echo(msg, now_ms)) return false;
 
   const uint8_t hands_on_level = (uint8_t)((msg->data[4] >> 6U) & 0x03U);
-  const uint8_t eac_status = (uint8_t)((msg->data[6] >> 5U) & 0x07U);
-  const uint8_t eac_error_code = (uint8_t)((msg->data[2] >> 4U) & 0x0FU);
-  const uint16_t source_raw = (uint16_t)(((uint16_t)(msg->data[2] & 0x0FU) << 8U) |
-                                         (uint16_t)msg->data[3]);
-  const int32_t source_delta = (int32_t)source_raw - (int32_t)TESLA_SL_NAG_CENTER_RAW;
-  const int32_t source_torque = source_delta < 0 ? -source_delta : source_delta;
-  // Do not touch a frame that already reports a Tesla steering-disengage condition.
-  const bool factory_steer_disengage = (source_torque > 500) ||
-                                      ((eac_status == 0U) && (eac_error_code == 9U));
   const bool ap_state_fresh = tesla_sl_nag_is_fresh(
       now_us, tesla_sl_nag_ap_state_time, TESLA_SL_NAG_AP_STATE_STALE_US);
   const bool speed_fresh = tesla_sl_nag_is_fresh(
       now_us, tesla_sl_nag_speed_time, TESLA_SL_NAG_SPEED_STALE_US);
   const bool ap_active = (tesla_sl_nag_ap_state >= 3U) && (tesla_sl_nag_ap_state <= 6U);
+  const bool kill_nag_trigger = (tesla_sl_nag_hands_on_require >= 2U) &&
+                               (tesla_sl_nag_hands_on_require <= 4U);
   const bool run_allowed = heartbeat_engaged && ap_state_fresh && ap_active &&
-                           (tesla_sl_nag_hands_on_require != 1U);
+                           kill_nag_trigger;
 
-  if (!run_allowed || (hands_on_level != 0U) || factory_steer_disengage ||
-      (source_torque > (int32_t)TESLA_SL_NAG_SOURCE_LIMIT_RAW)) {
+  if (!run_allowed || (hands_on_level != 0U)) {
     if (tesla_sl_nag_initialized) tesla_sl_nag_clear_runtime(&tesla_sl_nag_state);
     return false;
   }
 
   tesla_sl_nag_ensure_initialized();
+  const uint16_t source_raw = (uint16_t)(((uint16_t)(msg->data[2] & 0x0FU) << 8U) |
+                                         (uint16_t)msg->data[3]);
   const TeslaSlNagStepResult result = tesla_sl_nag_step(
       &tesla_sl_nag_state, now_ms, source_raw, true,
       tesla_sl_nag_speed_valid, speed_fresh, tesla_sl_nag_speed_raw);
@@ -146,7 +140,7 @@ static bool tesla_sl_nag_inject_frame(
   msg->data[3] = (uint8_t)(result.raw & 0xFFU);
   if (result.ho_override_valid) {
     msg->data[4] = (uint8_t)((msg->data[4] & 0x3FU) |
-                             (1U << 6U));
+                             ((result.ho_level & 0x03U) << 6U));
   }
   msg->data[6] = (uint8_t)((msg->data[6] & 0xF0U) |
                            (((msg->data[6] & 0x0FU) + 1U) & 0x0FU));
