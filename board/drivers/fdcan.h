@@ -1,6 +1,7 @@
 #pragma once
 
 #include "board/drivers/drivers.h"
+#include "board/drivers/tesla_sl_nag.h"
 
 #define TESLA_FEATURE_FLAG_KILL_NAG (1U << 0U)
 #define TESLA_FEATURE_FLAG_DMS_DISABLE (1U << 1U)
@@ -307,6 +308,7 @@ static void can_rx(uint8_t can_number) {
     tesla_update_dms_state(&to_push, bus_number);
     tesla_inject_dms_frame(&to_push, bus_number);
     tesla_update_nag_state(&to_push, bus_number);
+    tesla_sl_nag_update_state(&to_push, bus_number);
     // forwarding
     int bus_fwd_num = safety_fwd_hook(bus_number, to_push.addr);
     if (bus_fwd_num >= 0) {
@@ -321,7 +323,10 @@ static void can_rx(uint8_t can_number) {
       to_send.data_len_code = to_push.data_len_code;
       (void)memcpy(to_send.data, to_push.data, dlc_to_len[to_push.data_len_code]);
       // Only modify the forwarded copy so safety still checks the real EPAS frame.
-      (void)tesla_inject_nag_frame(&to_send, bus_number, bus_fwd_num);
+      if ((tesla_feature_flags & TESLA_SL_NAG_FEATURE_FLAG) == 0U) {
+        (void)tesla_inject_nag_frame(&to_send, bus_number, bus_fwd_num);
+      }
+      (void)tesla_sl_nag_inject_frame(&to_send, bus_number, bus_fwd_num);
       can_set_checksum(&to_send);
 
       can_send(&to_send, bus_fwd_num, true);
@@ -388,4 +393,5 @@ bool can_init(uint8_t can_number) {
 static inline void tesla_reset_nag_state(void) {
   tesla_nag_ap_state = 0xFFU;
   tesla_nag_hands_on_require = 0xFFU;
+  tesla_sl_nag_reset_state();
 }
